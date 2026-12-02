@@ -1,0 +1,253 @@
+---
+title: '一根 span 从代码到 Langfuse：六站'
+description: '一根 span 从代码到页面要过六站：记什么、怎么采、长成什么样、怎么发、怎么映射、怎么存。每站一个机制、一组坑。'
+publishDate: 2026-12-02
+tags: ['ai', 'observability', 'langfuse', 'opentelemetry']
+---
+
+一根 span 从代码到页面，中间有六站：记什么、怎么采、长成什么样、怎么发、怎么映射、怎么存。每一站都能让数据丢失或失真——页面空白可能卡在第一站，成本算错可能错在第五站。
+
+下面按六站走一遍。传播、采样、脱敏、语义约定这几件事不在某一站里，它们各卡在两站之间，走到哪说到哪。
+
+```mermaid
+flowchart LR
+  A["观测对象<br/>记什么"] --> B["采集<br/>自动 / 手动"]
+  B --> C["数据形态<br/>OTel span"]
+  C --> D["传输<br/>Batch → OTLP"]
+  D --> E["映射<br/>四级判定"]
+  E --> F["存储<br/>ClickHouse"]
+```
+
+## 一、观测对象：哪些步骤值得记
+
+判据只有一条：**有业务意义、有副作用、重做代价大**。
+
+```mermaid
+flowchart TD
+  A["这一步"] --> Q{"有业务意义 / 副作用 / 重做代价大？"}
+  Q -->|是| B["记：模型调用、工具调用、检索、审批、外部 HTTP、状态转移"]
+  Q -->|否| C["不记：内部函数、循环体、纯计算中间步骤"]
+```
+
+不必记：内部函数、循环体、纯计算的中间步骤——重做代价低，记了只是把存储撑大。
+
+存储量级算得出来：50 个 span × 2 KB × 1 万 run ≈ 每天 1 GB，一年 365 GB；只记关键 span（15 个）降到约 110 GB。两个都是经验假设，不是实测，但比例是真实的——粒度直接决定量级。
+
+这站的坑：
+
+- 安全事件（越权尝试、未确认的副作用）跟着采样一起被筛掉——它们一次就够出事，必须全采。
+- 只记了输入输出，没记版本（model / prompt / tool）——复现不出来，trace 白留。
+
+## 二、采集：自动和手动，最后汇成同一种东西
+
+```mermaid
+flowchart TD
+  A["业务代码"] --> B["手动埋点<br/>改代码，加 span"]
+  A --> C["自动插桩<br/>patch 第三方库调用"]
+  B --> D["OTel span"]
+  C --> D
+```
+
+自动插桩是零侵入：运行时 patch 库调用，不改业务代码。手动埋点要改代码，换来的是精确控制——编排层只有你知道这一步的业务含义。
+
+裸 OTel 的手动埋点，五步：
+
+```python
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+from opentelemetry.trace import Status, StatusCode
+
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+trace.set_tracer_provider(provider)          # 设全局的是 provider，不是 tracer
+
+tracer = trace.get_tracer("my.service.llm")  # 参数是 instrumentation scope 名
+
+with tracer.start_as_current_span("llm-call") as span:
+    span.set_attribute("gen_ai.request.model", "gpt-4o")
+    try:
+        response = call_model(prompt)
+    except Exception as ex:
+        span.set_status(Status(StatusCode.ERROR, f"{type(ex).__name__}: {ex}"))
+        span.record_exception(ex)
+        raise
+```
+
+Langfuse 的手动埋点，同一个操作：
+
+```python
+from langfuse import observe, get_client
+
+@observe(name="llm-call", as_type="generation")  # 自动捕获入参 / 返回值 / 耗时 / 异常
+def call_llm(prompt: str) -> str:
+    response = call_model(prompt)
+    get_client().update_current_generation(
+        model="gpt-4o",
+        usage_details={"input_tokens": 5, "output_tokens": 50},
+    )
+    return response
+```
+
+两段代码看着是两套 API，其实是同一根 span：`@observe` 最终走 OTel 的 `start_as_current_span`（`client.py:1487`），只是把语义写成了 `langfuse.*` 属性。
+
+叠加时两条规矩：同一操作只声明一次；父子关系跟调用栈走——tool 和 generation 是兄弟节点，父都是 agent / step span。
+
+还有一件决定 span 能不能接上的事：context。进程内靠 contextvars——`asyncio.create_task` 会复制 context，异步任务能接上；`run_in_executor`、`to_thread`、`threading.Thread` 的 context 是空的，新线程找不到 active span，就生成新 trace_id，变成一根孤儿根 span。修法：把 context attach 进去，或装 ThreadingInstrumentor。跨服务靠 W3C `traceparent` 的 inject / extract，两个服务共享同一个 trace_id。
+
+这站的坑：
+
+- 手动埋点写进循环体——span 数量跟着调用次数涨，存储直接失控。
+- 手动埋点包住了已经被自动插桩的库调用——同一个操作被声明两次，成本翻倍（下一节细说）。
+
+## 三、数据形态：一根 span 里有什么
+
+一根标准 OTel span 带这些字段：name、trace_id、span_id、parent_span_id、attributes、events、status、开始和结束时间。
+
+```mermaid
+flowchart TD
+  S["span"] --> F1["标识：trace_id / span_id / parent_span_id"]
+  S --> F2["语义：name / attributes / events / status"]
+  S --> F3["计时：start_time / end_time"]
+  F1 -.->|自动| A1["SDK 生成"]
+  F2 -.->|手填| A2["你写，或插桩代写"]
+  F3 -.->|自动| A3["SDK 生成"]
+```
+
+**只有树和计时是自动的。** name 要起，attributes 要填，events 要加，错误 status 要设——SDK 不替你猜语义。
+
+四个方法：`set_attribute`、`add_event`、`record_exception`、`set_status`。异常和状态成对出现：
+
+```python
+span.set_status(Status(StatusCode.ERROR, "TimeoutError: ..."))
+span.record_exception(ex)
+```
+
+`with` 退出自动 end；异常**穿过** with 会自动 record + 置 ERROR；被内部 `try/except` 吞掉，status 就是 UNSET——错误被记录了还是被吞了，取决于异常有没有穿出 with。
+
+span 创建时还有一个决定：采不采。head 采样在 SDK 里配（`ParentBased(TraceIdRatioBased(0.05))`），只看得到 trace_id，掷完骰子就定生死。想按结果采，得等下一站。
+
+这站的坑：
+
+- 手动创建的对象（`start_observation`）忘了 `end()`——没有 end_time，不进 processor，完全不导出，flush 也救不回来。
+- `set_status` 和 `record_exception` 只做一个——只记异常不置状态，status 还是 UNSET；只置状态不记异常，页面看不到异常详情。两个要成对。
+- span name 用动态值（比如拼上用户输入）——高基数，聚合和搜索都难用。name 应该是静态的操作名。
+
+## 四、传输：发出去，以及发不出去
+
+```mermaid
+sequenceDiagram
+    participant Code as 业务代码
+    participant SDK as OTel SDK
+    participant Q as BatchSpanProcessor
+    participant API as Langfuse API
+    participant DB as ClickHouse
+    Code->>SDK: start_as_current_span
+    SDK->>SDK: 记录属性 / 事件 / 状态
+    Code->>SDK: span.end()（with 退出）
+    SDK->>Q: on_end → 入队
+    Q->>API: 定时 / 批量 OTLP 导出
+    API->>DB: 异步摄入（15–30 秒）
+    DB-->>Code: 页面可查
+```
+
+BatchSpanProcessor 先把 span 放内存队列，再定时 / 批量导出。短命进程必须 `flush()` / `shutdown()`，否则进程退出，队列一起没。
+
+Langfuse 只收 OTLP over HTTP（JSON 或 protobuf），不支持 gRPC。端点 `/api/public/otel/v1/traces`，要带 `x-langfuse-ingestion-version: 4`——不带会走 v3 兼容路径，数据最多延迟 10 分钟。
+
+flush 之后也不是马上能查：服务端摄入是异步的，要等 15–30 秒。
+
+按结果采样的那一半也在这里：tail 采样在 Collector 里等 trace 结束再决定——能看到 status 和耗时，代价是要把整根 trace 缓冲到一块，多副本时同一 trace 的所有 span 必须进同一个 collector。指标要还原：head 采样 10%，页面显示成本 $500，实际约 $5000；tail 按结果采样，成功率会失真。
+
+脱敏唯一有效的点也是这里——导出时。Langfuse SDK 的 `mask_otel_spans` 在导出前改原始属性，能盖住第三方插桩写进去的东西；Collector 的 redaction 是兜底，管不到拼接在 JSON 里的内容。先采再删等于已经泄露。
+
+这站的坑：
+
+- 短命进程（脚本、Serverless）没 flush——进程退出，队列一起没。
+- 批量导出队列有上限（默认 2048 个 span），打满之后新 span 会被丢掉——高频埋点要留意。
+- 采样率是 provider 创建时的参数，运行中改不了——想调只能重建 provider，而全局 provider 只能 set 一次，所以一开始就要定好。
+
+## 五、映射：一根裸 span 会被认成什么
+
+```mermaid
+flowchart TD
+  S["一根裸 OTel span"] --> Q1{"有 langfuse.observation.type?"}
+  Q1 -->|是| T1["按声明类型<br/>永远赢"]
+  Q1 -->|否| Q2{"有 gen_ai.* 属性?"}
+  Q2 -->|是| T2["generation / embedding"]
+  Q2 -->|否| Q3{"已知 LLM 插桩 scope?"}
+  Q3 -->|是| T3["按插桩库映射"]
+  Q3 -->|否| T4["普通 span"]
+```
+
+带上 `gen_ai.request.model` 就是 generation；agent 推断不出来，只能显式写 `langfuse.observation.type`。
+
+字段有三种落点：映射得上的进可筛选的列；映射不上的进 `metadata.attributes`，能看不能筛；Langfuse 特有的一批（session、user、tags、version、environment）没有 `gen_ai.*` 对应，只能手写 `langfuse.*`。
+
+还有一道过滤：LangfuseSpanProcessor 默认只放行三类 span——Langfuse 自己 scope 的、带任意 `gen_ai.*` 属性的、已知 LLM 插桩 scope 的（`span_filter.py:104-108`）。普通 HTTP 插桩的 span 就算经过同一个 provider，也会被丢掉。
+
+映射的上游是语义约定。OTel GenAI 还在 Development（HTTP 那套才是 Stable），字段会改名——`gen_ai.system` 已经改成 `gen_ai.provider.name`——所以查询要过映射层，别把字段名写死。记的时候按类别记：主体、操作、用量、内容（可选）、错误，不用背全表。基线用 `gen_ai.*`，业务字段加自己的前缀；Langfuse 特有的类型和展示用 `langfuse.*` 显式声明。
+
+这站的坑：
+
+- 自定义属性乱占 `gen_ai.*` 前缀——被当成语义约定解读，类型判错。
+- `gen_ai.request.model` 写显示名不写模型 ID——成本按 ID 匹配价格表，匹配不上，成本算 0。
+
+## 六、存储：trace 只是行集合
+
+Langfuse v4 存进 ClickHouse 两张 event 表。所谓 trace，不是一张表里的一行，而是所有 `trace_id` 相同的 observation 行的集合。
+
+```mermaid
+flowchart LR
+  subgraph trace["trace = 同一个 trace_id 的行集合"]
+    R1["observation 行<br/>trace_id = t1"]
+    R2["observation 行<br/>trace_id = t1"]
+    R3["observation 行<br/>trace_id = t1"]
+  end
+  R1 --> CH[("ClickHouse<br/>observations 表")]
+  R2 --> CH
+  R3 --> CH
+  CH --> Q["按 session_id / user_id / trace_id 聚合"]
+```
+
+trace 级属性（user、session、tags、metadata）冗余到每一行上——写入变重，读取不用 join。聚合就按 `session_id` / `user_id` / `trace_id` 直接查。
+
+成本看三样：usage（input / output / cached 分桶，注意 total 别重复加）、model 匹配、时间桶。
+
+还有一个约束容易被忽略：SaaS 的 trace 只留 180 天，到期删除；dataset 是持久的。坏例要尽快沉淀进 dataset，别指望 Trace 长期可查。
+
+这站的坑：
+
+- 以为 trace 根行缺 usage 是故障——usage 只在 generation 上，根行没有是设计。
+- 坏例只留在 trace 里没沉淀进 dataset——180 天后随 trace 一起永久删除。
+
+## 混用：同一根 span，两个声明者
+
+自动和手动同时开，最疼的地方是同一个操作被声明两次：
+
+```mermaid
+flowchart TD
+  subgraph ok["正确：一次声明"]
+    A1["agent span"] --> G1["generation"]
+    G1 --> T1["tool span"]
+  end
+  subgraph bad["重复：两次声明"]
+    A2["agent span"] --> G2["generation（自动）"]
+    A2 --> G3["generation（手动）"]
+    G2 -.->|"时间重叠，成本 ×2"| G3
+  end
+```
+
+CallbackHandler 自动采一次 LLM 调用，外面又套一个 `@observe`，Langfuse 里就是两个时间重叠的 generation——成本算两遍，评测重复计数。
+
+修法不是二选一，有三种：去掉自动；全改手动；**结合**——LLM 调用仍由自动采集，手动那层用普通 span（不声明成 generation）只做业务分组。
+
+还有一个隐蔽的坑，项目 `agent.py` 里有一行注释记着：CallbackHandler 实例会持有 trace context，复用同一个实例，下一轮创建的 span 会以第一轮留下的 context 为父——两轮嵌套进同一根 trace。所以每轮要新建 handler。这跟 W3C 传播无关，是同一进程里的对象状态。
+
+## 数据没到页面，按五层查
+
+1. **provider**：tracer 是不是从全局 provider 来的？`set_tracer_provider` 只能生效一次——第一次 set 锁死全局，之后再 set 只打警告（`opentelemetry-api` 里是个 `Once` guard）。可以 new 多个 provider，但 `trace.get_tracer()` 永远只认全局那一个；新 provider 想生效，只能直接用它自己的 `get_tracer()`。两种失败：new 了没 set，span 走默认 NoOp；自建直接用但没挂 Langfuse 的 processor，span 哪也不去。
+2. **项目隔离**：public key 对不？按 key 过滤，不同 key 的 span 会被丢掉；多项目时 `get_client()` 不带 key 返回 disabled client，防串项目。
+3. **过滤**：有没有 `gen_ai.*`、scope 是不是已知插桩？都不是就被 `is_default_export_span` 丢掉。症状：只有 Langfuse 的 span，第三方库的看不到。
+4. **采样**：head 配了 10%，只剩十分之一，成本显示要乘 10。
+5. **flush**：短命进程没 flush，队列随进程退出一起没；flush 完也要等 15–30 秒才能查。
